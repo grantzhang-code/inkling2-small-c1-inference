@@ -10,7 +10,8 @@ sha256, unpacks them in order with OCI whiteout handling into <root>/rootfs (34 
 It creates NO links: the image's venv uses absolute paths (/opt/sglang, /opt/python, /sgl-workspace), so
 env/switch_runtime.sh points those paths at <root>/rootfs before serving.
 
-  python3 env/install_official_runtime.py [--root /mnt/ephemeral/sglang-official]
+  python3 env/install_official_runtime.py [--root /mnt/ephemeral/sglang-official] [--digest sha256:...]
+  (or: bash run.sh install, which takes both from config/c1_best.env)
 """
 import argparse
 import hashlib
@@ -106,17 +107,20 @@ def apply_layer(tgz, rootfs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', default='/mnt/ephemeral/sglang-official')
+    ap.add_argument('--digest', default=MANIFEST, help='linux/amd64 manifest digest of the image (config/c1_best.env)')
     args = ap.parse_args()
     root = Path(args.root)
     layers_dir, rootfs = root / 'layers', root / 'rootfs'
     layers_dir.mkdir(parents=True, exist_ok=True)
     done = root / 'rootfs.done'
     tok_box = [token()]
-    manifest = json.load(get(f'https://registry-1.docker.io/v2/{REPO}/manifests/{MANIFEST}', tok_box[0],
+    manifest = json.load(get(f'https://registry-1.docker.io/v2/{REPO}/manifests/{args.digest}', tok_box[0],
                              'application/vnd.oci.image.manifest.v1+json'))
     layers = manifest['layers']
     config = json.load(get(f'https://registry-1.docker.io/v2/{REPO}/blobs/{manifest["config"]["digest"]}', tok_box[0]))
     (root / 'image-config.json').write_text(json.dumps(config))
+    if done.exists() and done.read_text().strip() != args.digest:
+        raise SystemExit(f'{root} holds {done.read_text().strip()}, not {args.digest}: use another --root')
     if not done.exists():
         say(event='download', layers=len(layers), gb=round(sum(l['size'] for l in layers) / 1e9, 1))
         with ThreadPoolExecutor(8) as pool:
@@ -129,7 +133,7 @@ def main():
             apply_layer(p, rootfs)
             if i % 20 == 0:
                 say(event='applied', layer=i, of=len(paths))
-        done.write_text(MANIFEST + '\n')
+        done.write_text(args.digest + '\n')
         shutil.rmtree(layers_dir)
         say(event='rootfs_ready')
     links = [l for l in LINKS if (rootfs / l.lstrip('/')).exists()]

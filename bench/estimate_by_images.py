@@ -14,8 +14,9 @@
                          serving config; latency at concurrency 1 is almost entirely decode time.
 
   python bench/estimate_by_images.py [--tokens results/a1500v5_token_lengths_20261201.jsonl] [--decode-tok-s 499]
-Prints a markdown table: per image count the median output / reasoning tokens and the estimate at the median output
-length (the numbers reported on 2026-12-01), plus the mean of the per-question estimates.
+Prints a markdown table: per image count the median output / reasoning tokens, the mean first-token time, and the
+median and mean of the per-question estimates (within one image count the median estimate = the estimate at the median
+output length, i.e. the numbers reported on 2026-12-01).
 """
 import argparse
 import json
@@ -36,23 +37,22 @@ def main():
     ttft = lambda n: args.ttft_base + args.ttft_per_image * n  # noqa: E731
     est = lambda r: ttft(r["n_img"]) + r["completion_tokens"] / args.decode_tok_s  # noqa: E731
 
-    def line(label, rs, n_for_ttft):
+    def line(label, rs):
         out = st.median(r["completion_tokens"] for r in rs)
         think = st.median(r["reasoning_tokens"] for r in rs)
-        at_median = ttft(n_for_ttft) + out / args.decode_tok_s
-        return (f"| {label} | {len(rs):,} | {out:,.0f} | {think:,.0f} | {ttft(n_for_ttft):.2f} | **{at_median:.1f}** | "
-                f"{st.mean(est(r) for r in rs):.1f} |")
+        e = [est(r) for r in rs]
+        return (f"| {label} | {len(rs):,} | {out:,.0f} | {think:,.0f} | {st.mean(ttft(r['n_img']) for r in rs):.2f} | "
+                f"**{st.median(e):.1f}** | **{st.mean(e):.1f}** |")
 
-    print("| 参考图张数 | 题数 | 输出 token 中位 | 其中思考 token 中位 | 首 token 估计（s） | **并发 1 耗时估算（s，按中位输出）** | 逐题估算的均值（s） |")
+    print("| 参考图张数 | 题数 | 输出 token 中位 | 其中思考 token 中位 | 首 token 估计（s，组内平均） | **耗时中位（s）** | **耗时均值（s）** |")
     print("|---|---|---|---|---|---|---|")
     by = {}
     for r in rows:
         by.setdefault(r["n_img"], []).append(r)
     for n in sorted(by):
-        print(line(str(n), by[n], n))
-    multi = [r for r in rows if r["n_img"] >= 5]
-    print(line("5–12 合并", multi, round(st.mean(r["n_img"] for r in multi))))
-    print(line("全部", rows, 1))
+        print(line(str(n), by[n]))
+    print(line("5–12 合并", [r for r in rows if r["n_img"] >= 5]))
+    print(line("全部", rows))
 
 
 if __name__ == "__main__":
