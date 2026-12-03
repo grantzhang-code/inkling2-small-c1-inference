@@ -11,11 +11,14 @@
 #   bash run.sh status           health + runtime links
 #   bash run.sh stop             stop the server (then POST_STOP_HOOK)
 #   bash run.sh restore          put back the /opt links and the original config.json
-#   bash run.sh all              install + model + serve + smoke
+#   bash run.sh up [MODEL_DIR]   ONE-CLICK (= start.sh): official runtime if needed (auto-detected) + model + serve +
+#                                smoke, then prints how to run inference
+#   bash run.sh down             = stop.sh: stop + restore
 set -euo pipefail
 cd "$(dirname "$0")"
 source config/c1_best.env
 URL=http://127.0.0.1:$PORT
+SGLANG_LINK=${SGLANG_LINK:-/opt/sglang}     # what env/switch_runtime.sh repoints (overridable only for tests)
 log() { echo "[run.sh $(date -u +%H:%M:%SZ)] $*"; }
 healthy() { curl -sf -m 5 "$URL/health" >/dev/null 2>&1; }
 
@@ -31,6 +34,18 @@ gpus_free() {
 cmd_install() {
   python3 env/install_official_runtime.py --root "$OFFICIAL_ROOT" --digest "$SGLANG_IMAGE_DIGEST"
   bash env/switch_runtime.sh official
+}
+
+cmd_runtime() {
+  # official runtime already unpacked and active / running inside the official image itself / otherwise install it
+  if [ "$(readlink "$SGLANG_LINK" 2>/dev/null)" = "$OFFICIAL_ROOT/rootfs$SGLANG_LINK" ]; then
+    log "runtime: official, unpacked in $OFFICIAL_ROOT"
+  elif [ "${SGLANG_BUILD_COMMIT:-}" = "$OFFICIAL_SGLANG_COMMIT" ] && [ ! -L "$SGLANG_LINK" ]; then
+    log "runtime: inside the official image (SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:0:8}), no install needed"
+  else
+    log "runtime: not the official one -> unpacking $SGLANG_IMAGE@${SGLANG_IMAGE_DIGEST:7:12} into $OFFICIAL_ROOT"
+    cmd_install
+  fi
 }
 
 cmd_model() {
@@ -75,6 +90,26 @@ case ${1:-} in
   restore)
     bash env/switch_runtime.sh restore
     bash env/prepare_model.sh restore ;;
+  up)
+    [ -n "${2:-}" ] && { MODEL=$2; export MODEL; }
+    log "[1/4] runtime"; cmd_runtime
+    log "[2/4] model $MODEL"; cmd_model
+    log "[3/4] server"; cmd_serve
+    log "[4/4] smoke request"
+    python3 client/smoke_request.py --url "$URL" || { log "smoke request failed, server log: $LOG_DIR/serve.log"; exit 1; }
+    cat <<EOF
+
+Inkling-2-Small is serving on $URL  (log: $LOG_DIR/serve.log)
+  inference:  python3 infer.py --image ref1.png --image ref2.png --text "<instruction>" [--system prompt.txt] [--schema schema.json]
+  batch:      python3 infer.py --jsonl requests.jsonl --out results.jsonl
+  stop:       bash stop.sh
+EOF
+    ;;
+  down)
+    bash serve/serve_c1_best.sh stop
+    [ -n "$POST_STOP_HOOK" ] && { log "POST_STOP_HOOK: $POST_STOP_HOOK"; bash -c "$POST_STOP_HOOK"; }
+    bash env/switch_runtime.sh restore
+    bash env/prepare_model.sh restore ;;
   all) cmd_install; cmd_model; cmd_serve; python3 client/smoke_request.py --url "$URL" ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,18p' "$0"; exit 1 ;;
 esac

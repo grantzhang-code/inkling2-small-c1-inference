@@ -4,31 +4,34 @@
 
 | 项 | 内容 |
 |---|---|
-| 版本 | tag **`v1.1`**（`git clone --branch v1.1 https://github.com/grantzhang-code/inkling2-small-c1-inference.git`） |
+| 版本 | tag **`v1.2`**（`git clone --branch v1.2 https://github.com/grantzhang-code/inkling2-small-c1-inference.git`） |
 | 结论 | 官方 SGLang 运行时 + TP8/EP8 + DSpark 投机解码 + MegaMoE + 块验证：并发 1 **488 tok/s**（端到端含预填充；纯解码 499 tok/s）。11-27 基线 389 tok/s，提升 25%。答案合法率、正常结束率都是 100% |
 | 单条耗时 | 实测 24 条（以单图为主）中位 9.6 s；1–12 张参考图的耗时为推算值，单图中位约 9.3 s、5–12 张约 18–20 s（见下文表格） |
 | 适用场景 | 单条请求、交互、并发 ≤ 4。并发 ≥ 32 或一次性大批量要换配置，见「其他并发怎么选」 |
-| 推理脚本 | `infer.py`（发请求：单条或 JSONL 批量）、`run.sh`（起停服务的一键入口）、`serve/serve_c1_best.sh`（服务端启动命令） |
+| 推理脚本 | `start.sh` / `stop.sh`（一键起停）、`infer.py`（发请求：单条或 JSONL 批量）、`serve/serve_c1_best.sh`（服务端启动命令） |
 | 运行环境配置 | `config/c1_best.env`：镜像和 digest、模型路径、端口、GPU、并行与精度参数、共享节点钩子 |
 | 实测数据 | `results/raw/`（原始结果行）、`results/a1500v5_token_lengths_20261201.jsonl`（1,540 题的 token 数） |
 | 测试机器 | gavinruan 的两台 Coyote B300 整机（qwjxn、4jjbc），2026-11-30 22Z 到 12-01 00:15Z |
 
-## 上手
+## 上手（一键启动）
 
 ```bash
-git clone --branch v1.1 https://github.com/grantzhang-code/inkling2-small-c1-inference.git && cd inkling2-small-c1-inference
-export MODEL=/path/to/Inkling-2-Small     # 权重目录；不完整时 run.sh model 会从 HF 下载（367 GB）
-
-bash run.sh install    # 只有不能换镜像的 pod 需要（如 Coyote hold pod）；在官方镜像里运行就跳过
-bash run.sh model      # 检查权重 + 换上 serving 用的 config.json
-bash run.sh serve      # 后台起服务，就绪才返回（新节点首次启动 FA4 JIT 约 10–15 分钟）
-python3 infer.py --image ref1.png --image ref2.png --text "Replace the cat on the left with a dog"
-
-bash run.sh stop && bash run.sh restore   # 停服务；还原运行时软链和 config.json
+git clone --branch v1.2 https://github.com/grantzhang-code/inkling2-small-c1-inference.git && cd inkling2-small-c1-inference
+bash start.sh /path/to/Inkling-2-Small             # 一键启动；看到 SMOKE_OK 就可以用了
+python3 infer.py --image ref1.png --text "<指令>"    # 推理
+bash stop.sh                                        # 停服务并还原环境
 ```
 
-- 端口、GPU、共享节点钩子（起服务前让保活任务让出 GPU）等都在 `config/c1_best.env`，命令前加环境变量也能覆盖。
-- 手边没有图时，`bash run.sh smoke` 发一条程序生成的合成请求，最后一行是 `SMOKE_OK` 就说明服务正常。
+`start.sh` 依次做四件事，每一步都会自动判断是否需要做：
+
+1. **运行时**：已经在官方镜像里运行就直接用；否则把镜像解包到本地盘并切换过去，约 3.5 分钟，例如 Coyote hold pod。
+2. **权重**：目录里权重不完整时从 HF 下载（367 GB），然后换上 serving 用的 `config.json`。
+3. **起服务**：后台启动，等到就绪才继续。新节点第一次启动时 FA4 要 JIT 编译，约 10–15 分钟。
+4. **冒烟**：发一条程序生成的合成请求，最后一行是 `SMOKE_OK` 就说明服务正常。
+
+- 不传权重目录时用 `config/c1_best.env` 里的 `MODEL`。端口、GPU、共享节点钩子（起服务前让保活任务让出 GPU）也在这个文件里改。
+- `stop.sh` 停服务，并把运行时软链和 `config.json` 都还原。
+- 想分步执行：`bash run.sh` 不带参数会列出全部子命令（install、model、serve、smoke、bench、status、stop、restore）。
 
 ## 推理脚本
 
@@ -83,7 +86,8 @@ def infer(images, text, system, schema=None, url="http://127.0.0.1:30000"):
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `SGLANG_IMAGE` / `SGLANG_IMAGE_DIGEST` | `lmsysorg/sglang:dev-inkling-2-small` / `sha256:121d70fa…` | 固定的官方镜像 |
-| `OFFICIAL_ROOT` | `/mnt/ephemeral/sglang-official` | `run.sh install` 解包的位置；在镜像内运行时不用 |
+| `OFFICIAL_SGLANG_COMMIT` | `7b5fb39b…` | 官方镜像自带环境变量 `SGLANG_BUILD_COMMIT` 的值；`start.sh` 据此判断是否已在官方镜像里，是就跳过安装 |
+| `OFFICIAL_ROOT` | `/mnt/ephemeral/sglang-official` | 需要安装时解包到这里；在镜像内运行时不用 |
 | `HF_REPO` / `MODEL` | `thinkingmachines/Inkling-2-Small` / `/mnt/ephemeral/inkling2-lora/models/Inkling2` | 权重来源、本地目录 |
 | `PORT` / `GPUS` / `SERVED_NAME` | `30000` / `0,…,7` / `inkling2-small` | 服务端口、用哪些卡、请求里的 `model` 名 |
 | `MAX_RUNNING` | `64` | 最大并发请求数，也是解码 CUDA Graph 的最大 batch；不影响 batch 1 的速度（实测值 64） |
@@ -91,7 +95,7 @@ def infer(images, text, system, schema=None, url="http://127.0.0.1:30000"):
 | `EXTRA` | 空 | 额外的服务端参数 |
 | `PRE_SERVE_HOOK` / `POST_STOP_HOOK` / `GPU_FREE_MIB` | 空 / 空 / `500` | 共享节点用的钩子和显存检查阈值 |
 
-`run.sh serve` 最终执行的命令（`serve/serve_c1_best.sh`）：
+起服务最终执行的命令（`serve/serve_c1_best.sh`）：
 
 ```bash
 python -m sglang.launch_server --model-path $MODEL --host 0.0.0.0 --port 30000 \
@@ -104,7 +108,7 @@ python -m sglang.launch_server --model-path $MODEL --host 0.0.0.0 --port 30000 \
 ```
 
 - 相对默认配置只多了三项：`--speculative-algorithm DSPARK`、`--speculative-use-block-verification`、`--moe-a2a-backend megamoe`。
-- 用 `run.sh install` 装的运行时，脚本会先 source `$OFFICIAL_ROOT/official.env`，并检查 `/opt/sglang` 已经切到官方 rootfs。
+- 用解包安装的运行时时，脚本会先 source `$OFFICIAL_ROOT/official.env`，并检查 `/opt/sglang` 已经切到官方 rootfs。
 - Coyote hold pod 里带的多机 EFA / OFI-NCCL 环境变量会先清掉，单机服务不需要它们。
 
 ## 实测结果（并发 1，24 条真实请求串行）
@@ -195,8 +199,8 @@ python -m sglang.launch_server --model-path $MODEL --host 0.0.0.0 --port 30000 \
 
 ## 已知限制
 
-- **本仓库的脚本只做过离线验证**：用假的 GPU 和服务端跑通了 `run.sh` 的 model → serve → smoke → stop → restore 和 `infer.py` 的单条、批量、续跑，服务端启动参数与实测配置逐项一致，请求转换与实测时逐字节一致（`tests/selftest_offline.py`）。整理后的这套脚本还没在 B300 上实际起过服务；488 tok/s 是用同样参数的原始脚本测出来的。
-- **docker 方式没测过**：直接在官方镜像里运行这条路径没测过，实测都是 `run.sh install` 的方式。
+- **本仓库的脚本只做过离线验证**：用假的 GPU 和服务端跑通了 `start.sh` → `infer.py` → `stop.sh`（「已在官方镜像里」和「需要解包安装」两条路径都测了，解包这条连的是真实 Docker Hub）以及 `infer.py` 的单条、批量、续跑，服务端启动参数与实测配置逐项一致，请求转换与实测时逐字节一致（`tests/selftest_offline.py`）。整理后的这套脚本还没在 B300 上实际起过服务；488 tok/s 是用同样参数的原始脚本测出来的。
+- **docker 方式没测过**：直接在官方镜像里运行这条路径没测过，实测都是在 hold pod 里解包安装的方式。
 - **1–12 张参考图的耗时是推算**：多图的首 token 时间也没在官方运行时上测过。
 - **官方运行时的逐条明细已丢失**：测试节点 qwjxn、4jjbc 于 12-01 被集群节点滚动更新驱逐，逐条请求明细、profile 和多并发结果随 pod 本地盘丢失，只留下汇总行（`results/raw/`）。
 - **请求体不在仓库里**：里面有用户参考图。auto1500-v5 的 1,540 个请求在 `s3://core-cn-oss.canva.com/usr/grantzhang/inkling2-lora/inkling2-small-lora-knn73k-1130-eval/a1500v5-v18b-bodies/{A,B}/`，需要内部权限。
@@ -205,8 +209,9 @@ python -m sglang.launch_server --model-path $MODEL --host 0.0.0.0 --port 30000 \
 
 | 路径 | 内容 |
 |---|---|
+| `start.sh` / `stop.sh` | 一键启动（运行时 → 权重 → 起服务 → 冒烟，按需执行）/ 停止并还原 |
 | `infer.py` | 推理脚本：单条请求或 JSONL 逐条批量（并发 1），可续跑 |
-| `run.sh` | 一键入口：`install`、`model`、`serve`、`smoke`、`bench`、`status`、`stop`、`restore`、`all` |
+| `run.sh` | 分步入口：`install`、`model`、`serve`、`smoke`、`bench`、`status`、`stop`、`restore`，以及 `up` / `down`（= start.sh / stop.sh） |
 | `config/c1_best.env` | 运行环境配置（所有脚本都读它，环境变量优先） |
 | `serve/serve_c1_best.sh` | 服务端启动脚本（前台运行；`stop` 停服务） |
 | `env/install_official_runtime.py` | 把官方镜像按固定 digest 解包到 pod 的本地盘 |

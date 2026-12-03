@@ -21,7 +21,8 @@ fi
 # Runtime unpacked by env/install_official_runtime.py (pods that cannot run the image): use it. Inside the official image
 # itself there is no $OFFICIAL_ROOT/official.env and nothing is sourced.
 if [ -e "$OFFICIAL_ROOT/official.env" ]; then
-  [ "$(readlink /opt/sglang)" = "$OFFICIAL_ROOT/rootfs/opt/sglang" ] || { echo "run: bash env/switch_runtime.sh official"; exit 1; }
+  L=${SGLANG_LINK:-/opt/sglang}
+  [ "$(readlink "$L")" = "$OFFICIAL_ROOT/rootfs$L" ] || { echo "run: bash env/switch_runtime.sh official"; exit 1; }
   source "$OFFICIAL_ROOT/official.env"
 fi
 # Coyote hold pods export EFA / OFI-NCCL settings for multi-node jobs; a single-node server must not load them, and the
