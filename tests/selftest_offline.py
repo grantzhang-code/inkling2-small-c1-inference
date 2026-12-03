@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Offline self-test (no GPU): a fake streaming OpenAI server checks client/inkling_request.py and bench/c1_bench.py
-parse the SGLang stream the way the measurements did; with --bodies it also converts real captured rewrite calls.
+"""Offline self-test (no GPU): a fake streaming OpenAI server checks client/inkling_request.py, infer.py and
+bench/c1_bench.py parse the SGLang stream the way the measurements did; with --bodies it also converts real captured rewrite calls.
 
   python tests/selftest_offline.py [--bodies <dir with order.txt and the *.body.json files it lists>]
 """
@@ -56,6 +56,23 @@ def main():
     assert r["reasoning"] == "".join(THINK) and json.loads(r["answer"]) == {"instruction": "make the sky blue"}
     assert r["start"] <= r["first"] <= r["first_answer"] <= r["end"]
     print("stream_chat OK")
+
+    from smoke_request import png
+    with tempfile.TemporaryDirectory() as d:
+        img, sch = Path(d) / "a.png", Path(d) / "schema.json"
+        png(img)
+        sch.write_text(json.dumps({"type": "object", "properties": {"instruction": {"type": "string"}}}))
+        p = subprocess.run([sys.executable, str(ROOT / "infer.py"), "--url", url, "--image", str(img), "--text", "x",
+                            "--schema", str(sch)], capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0 and json.loads(p.stdout) == {"instruction": "make the sky blue"}, p.stdout + p.stderr
+        (Path(d) / "req.jsonl").write_text(json.dumps({"id": "q1", "images": ["a.png"], "text": "x"}) + "\n")
+        for _ in range(2):   # second run resumes: nothing left to do
+            p = subprocess.run([sys.executable, str(ROOT / "infer.py"), "--url", url, "--jsonl", str(Path(d) / "req.jsonl"),
+                                "--out", str(Path(d) / "out.jsonl")], capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+        rows = [json.loads(l) for l in (Path(d) / "out.jsonl").read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]["finish"] == "stop" and rows[0]["completion_tokens"] == 15, rows
+    print("infer.py OK")
 
     if args.bodies:
         order = [l.strip() for l in (args.bodies / "order.txt").read_text().splitlines() if l.strip()]

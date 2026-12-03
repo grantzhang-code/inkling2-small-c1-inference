@@ -4,71 +4,67 @@
 
 | 项 | 内容 |
 |---|---|
-| 版本 | tag **`v1.0`**（`git clone --branch v1.0 https://github.com/grantzhang-code/inkling2-small-c1-inference.git`） |
+| 版本 | tag **`v1.1`**（`git clone --branch v1.1 https://github.com/grantzhang-code/inkling2-small-c1-inference.git`） |
 | 结论 | 官方 SGLang 运行时 + TP8/EP8 + DSpark 投机解码 + MegaMoE + 块验证：并发 1 **488 tok/s**（端到端含预填充；纯解码 499 tok/s）。11-27 基线 389 tok/s，提升 25%。答案合法率、正常结束率都是 100% |
 | 单条耗时 | 实测 24 条（以单图为主）中位 9.6 s；1–12 张参考图的耗时为推算值，单图中位约 9.3 s、5–12 张约 18–20 s（见下文表格） |
 | 适用场景 | 单条请求、交互、并发 ≤ 4。并发 ≥ 32 或一次性大批量要换配置，见「其他并发怎么选」 |
-| 推理脚本 | `serve/serve_c1_best.sh`（服务端）、`client/inkling_request.py`（客户端）、`run.sh`（一键入口） |
+| 推理脚本 | `infer.py`（发请求：单条或 JSONL 批量）、`run.sh`（起停服务的一键入口）、`serve/serve_c1_best.sh`（服务端启动命令） |
 | 运行环境配置 | `config/c1_best.env`：镜像和 digest、模型路径、端口、GPU、并行与精度参数、共享节点钩子 |
 | 实测数据 | `results/raw/`（原始结果行）、`results/a1500v5_token_lengths_20261201.jsonl`（1,540 题的 token 数） |
 | 测试机器 | gavinruan 的两台 Coyote B300 整机（qwjxn、4jjbc），2026-11-30 22Z 到 12-01 00:15Z |
 
-## 三步上手
-
-**0. 取代码，按需改配置**：
+## 上手
 
 ```bash
-git clone --branch v1.0 https://github.com/grantzhang-code/inkling2-small-c1-inference.git
-cd inkling2-small-c1-inference
+git clone --branch v1.1 https://github.com/grantzhang-code/inkling2-small-c1-inference.git && cd inkling2-small-c1-inference
+export MODEL=/path/to/Inkling-2-Small     # 权重目录；不完整时 run.sh model 会从 HF 下载（367 GB）
+
+bash run.sh install    # 只有不能换镜像的 pod 需要（如 Coyote hold pod）；在官方镜像里运行就跳过
+bash run.sh model      # 检查权重 + 换上 serving 用的 config.json
+bash run.sh serve      # 后台起服务，就绪才返回（新节点首次启动 FA4 JIT 约 10–15 分钟）
+python3 infer.py --image ref1.png --image ref2.png --text "Replace the cat on the left with a dog"
+
+bash run.sh stop && bash run.sh restore   # 停服务；还原运行时软链和 config.json
 ```
 
-- 一般只需要改 `config/c1_best.env` 里的 `MODEL`（权重目录）和 `PORT`。
-- 也可以不改文件，直接在命令前用环境变量覆盖，例如 `MODEL=/data/Inkling2 bash run.sh serve`。
+- 端口、GPU、共享节点钩子（起服务前让保活任务让出 GPU）等都在 `config/c1_best.env`，命令前加环境变量也能覆盖。
+- 手边没有图时，`bash run.sh smoke` 发一条程序生成的合成请求，最后一行是 `SMOKE_OK` 就说明服务正常。
 
-**1. 运行时和权重**：
+## 推理脚本
+
+`infer.py`：只用 Python 标准库，向上面起好的服务发请求。
 
 ```bash
-bash run.sh install
+# 单条：答案打印到 stdout，token 数和耗时打印到 stderr
+python3 infer.py --image ref1.png --image ref2.png --text "<用户指令>" --system prompt.txt --schema schema.json --out answer.json
+
+# 批量：逐条串行（= 并发 1，也就是实测口径），中断后重跑会跳过已完成的 id
+python3 infer.py --jsonl requests.jsonl --out results.jsonl
 ```
 
-```bash
-bash run.sh model
+- `requests.jsonl` 每行一条：`{"id": "q1", "images": ["a.png", "b.png"], "text": "...", "system": "...", "schema": {...}}`，`system`、`schema` 可省略，省略时用命令行的 `--system` / `--schema`；图片路径相对 JSONL 文件所在目录。
+- 每条输出：`answer`（给了 schema 时是解析好的 JSON）、`finish`、`prompt_tokens`、`completion_tokens`、`reasoning_tokens`、`ttft_s`、`latency_s`；加 `--keep-reasoning` 会同时保存思考文本。
+- 实测的改写任务用的是 v18b 四支路提示词和答案 schema（内部文件，不在本仓库），参数为 `reasoning_effort high`、`max_tokens 32000`、温度用服务端默认值 1。不传 `--system` / `--schema` 时用通用提示词，答案格式不做约束。
+
+想嵌进自己的代码，核心就是一次 OpenAI 兼容请求：
+
+```python
+import base64, json, mimetypes, urllib.request
+
+def infer(images, text, system, schema=None, url="http://127.0.0.1:30000"):
+    content = [{"type": "image_url", "image_url": {"url": f"data:{mimetypes.guess_type(p)[0] or 'image/png'};base64,"
+                                                          + base64.b64encode(open(p, "rb").read()).decode()}} for p in images]
+    content.append({"type": "text", "text": text})
+    req = {"model": "inkling2-small", "max_tokens": 32000, "reasoning_effort": "high",
+           "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+    if schema:   # 约束解码：答案严格符合这个 JSON schema
+        req["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema, "strict": True}}
+    r = urllib.request.Request(url + "/v1/chat/completions", json.dumps(req).encode(), {"Content-Type": "application/json"})
+    msg = json.load(urllib.request.urlopen(r, timeout=3600))["choices"][0]["message"]
+    return msg["content"], msg.get("reasoning_content")      # 答案, 思考过程
 ```
 
-- **`install`**：只有不能换镜像的 pod 才需要（例如 Coyote / Kueue 的 hold pod，实测就是这种）。
-  - 它从 Docker Hub 拉固定 digest 的官方镜像（78 层、15.7 GB），逐层校验 sha256 后解包到 `$OFFICIAL_ROOT`（34 GB），再把 `/opt/sglang`、`/opt/python`、`/sgl-workspace` 指过去。
-  - 11-30 实测下载加解包约 3.5 分钟。
-  - 如果你能直接在 `lmsysorg/sglang:dev-inkling-2-small@sha256:121d70fa…` 镜像里运行，跳过这一步。
-- **`model`**：权重不完整时从 HF 下载（367 GB），然后把 `config.json` 换成去掉 `quantization_config` 的版本，原文件保存为 `config.json.orig`。
-
-**2. 起服务并冒烟**：
-
-```bash
-bash run.sh serve
-```
-
-```bash
-bash run.sh smoke
-```
-
-- **`serve`**：后台启动，日志写到 `logs/serve.log`，等 `/health` 返回 200 后才退出。
-  - 新节点第一次启动时 FA4 要 JIT 编译，约 10–15 分钟；之后几分钟就能起来。
-  - 启动前会检查 `$GPUS` 上的显存是否已经空出来（每卡 < 500 MiB）。
-- **`smoke`**：发一条合成请求，不需要任何内部数据：一张程序生成的图 + 一句编辑指令，reasoning high，答案用 JSON schema 约束。打印耗时和解码速度，最后一行是 `SMOKE_OK` 才算通过。`bash run.sh smoke 4` 可以带 4 张图。
-
-**3. 用完收尾**：
-
-```bash
-bash run.sh stop
-```
-
-```bash
-bash run.sh restore
-```
-
-- `stop` 停服务；`restore` 把 `/opt` 下的软链和 `config.json` 都换回原样。
-- 一次跑完前三步：`bash run.sh all`，等于 install + model + serve + smoke。
-- **共享 GPU 节点**：节点上有保活之类的占卡任务时，在配置里设 `PRE_SERVE_HOOK` / `POST_STOP_HOOK`，让它在起服务前让出 GPU、停服务后恢复。`config/c1_best.env` 里有 gavinruan hold 的示例。
+需要流式输出和首 token 计时的话，用 `client/inkling_request.py` 里的 `stream_chat()`（`infer.py` 用的就是它）。
 
 ## 运行环境配置
 
@@ -110,47 +106,6 @@ python -m sglang.launch_server --model-path $MODEL --host 0.0.0.0 --port 30000 \
 - 相对默认配置只多了三项：`--speculative-algorithm DSPARK`、`--speculative-use-block-verification`、`--moe-a2a-backend megamoe`。
 - 用 `run.sh install` 装的运行时，脚本会先 source `$OFFICIAL_ROOT/official.env`，并检查 `/opt/sglang` 已经切到官方 rootfs。
 - Coyote hold pod 里带的多机 EFA / OFI-NCCL 环境变量会先清掉，单机服务不需要它们。
-
-## 调用方式
-
-服务端是 OpenAI 兼容的 chat completions 接口（`POST /v1/chat/completions`）。实测用的请求格式：
-
-```json
-{
-  "model": "inkling2-small",
-  "messages": [
-    {"role": "system", "content": "<四支路之一的 v18b 改写提示词>"},
-    {"role": "user", "content": [
-      {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}},
-      {"type": "text", "text": "<用户的编辑指令>"}
-    ]}
-  ],
-  "reasoning_effort": "high",
-  "max_tokens": 32000,
-  "response_format": {"type": "json_schema", "json_schema": {"name": "rewrite", "schema": {}, "strict": true}}
-}
-```
-
-- 参考图用 base64 data URL，可以有多张，按顺序放在 user content 里。
-- 温度用服务端默认值 1。
-- 回答里 `reasoning_content` 是思考过程，`content` 是符合 schema 的答案 JSON。
-
-Python 客户端（`client/inkling_request.py`）：
-
-```python
-import sys; sys.path.insert(0, "client")
-from pathlib import Path
-from inkling_request import build_chat, stream_chat
-
-req = build_chat(system_prompt, [Path("ref1.png"), Path("ref2.jpg"), "用户指令"], schema=answer_schema, effort="high")
-r = stream_chat("http://127.0.0.1:30000", req)
-print(r["answer"], r["completion_tokens"], r["reasoning_tokens"], r["end"] - r["start"])
-```
-
-- `build_chat()`：用 system prompt、文字、图片路径、schema 拼请求。
-- `stream_chat()`：流式调用，返回答案、思考文本、服务端 token 数，以及发出、首 token、首个答案 token、结束四个时间点。
-- `gemini_body_to_chat()`：把抓包下来的 Gemini 格式请求（`{key, body}` 文件）转成上面的 chat 请求，与实测时逐字节一致。
-- 单条命令行调用：`python3 client/inkling_request.py --url http://127.0.0.1:30000 --body <某个 .body.json>`。
 
 ## 实测结果（并发 1，24 条真实请求串行）
 
@@ -240,7 +195,7 @@ print(r["answer"], r["completion_tokens"], r["reasoning_tokens"], r["end"] - r["
 
 ## 已知限制
 
-- **v1.0 的脚本只做过离线验证**：用假的 GPU 和服务端跑通了 `run.sh` 的 model → serve → smoke → stop → restore，服务端启动参数与实测配置逐项一致，请求转换与实测时逐字节一致（`tests/selftest_offline.py`）。整理后的这套脚本还没在 B300 上实际起过服务；488 tok/s 是用同样参数的原始脚本测出来的。
+- **本仓库的脚本只做过离线验证**：用假的 GPU 和服务端跑通了 `run.sh` 的 model → serve → smoke → stop → restore 和 `infer.py` 的单条、批量、续跑，服务端启动参数与实测配置逐项一致，请求转换与实测时逐字节一致（`tests/selftest_offline.py`）。整理后的这套脚本还没在 B300 上实际起过服务；488 tok/s 是用同样参数的原始脚本测出来的。
 - **docker 方式没测过**：直接在官方镜像里运行这条路径没测过，实测都是 `run.sh install` 的方式。
 - **1–12 张参考图的耗时是推算**：多图的首 token 时间也没在官方运行时上测过。
 - **官方运行时的逐条明细已丢失**：测试节点 qwjxn、4jjbc 于 12-01 被集群节点滚动更新驱逐，逐条请求明细、profile 和多并发结果随 pod 本地盘丢失，只留下汇总行（`results/raw/`）。
@@ -250,6 +205,7 @@ print(r["answer"], r["completion_tokens"], r["reasoning_tokens"], r["end"] - r["
 
 | 路径 | 内容 |
 |---|---|
+| `infer.py` | 推理脚本：单条请求或 JSONL 逐条批量（并发 1），可续跑 |
 | `run.sh` | 一键入口：`install`、`model`、`serve`、`smoke`、`bench`、`status`、`stop`、`restore`、`all` |
 | `config/c1_best.env` | 运行环境配置（所有脚本都读它，环境变量优先） |
 | `serve/serve_c1_best.sh` | 服务端启动脚本（前台运行；`stop` 停服务） |
